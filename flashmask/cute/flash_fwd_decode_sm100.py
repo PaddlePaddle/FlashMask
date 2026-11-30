@@ -16,9 +16,12 @@
 # aligns the query bottom-right (it is the newest token), 0 matches the main kernel's Sq = 1
 # semantics (flashmask_attention dispatch).
 #
+# Optional learnable_sink (H,) adds one extra logit per query head with a zero value row, as in
+# the main kernel: split 0 adds exp(sink - max) to its row sum (and LSE), other splits do not.
+#
 # Core contract: Q is (B,H,D), K and V are (B,S,Hkv,D), O is (splits,B,H,D), optional LSE is
-# (splits,B,H) fp32 natural log. Empty splits write O=0 and, when requested, LSE=-inf.
-# The caller launches the combine kernel if splits>1.
+# (splits,B,H) fp32 natural log. Empty splits write O=0 and, when requested, LSE=-inf (LSE =
+# sink on split 0 with a sink). The caller launches the combine kernel if splits>1.
 # Warp roles in one CTA: warp 0 QK MMA, warp 1 PV MMA, warp 2 K/V load + final statistics,
 # warp 3 Q load + O store; WG1 / WG2 alternate softmax, WG3 corrects O.
 
@@ -434,6 +437,7 @@ class _SwapABCore:
         mStartEnd: cute.Tensor | None,  # (batch, H_m, seqlen_k, num_vecs) int32 column mask
         mBlockCnt: cute.Tensor | None,  # (batch, num_heads_kv, 1) int32 visible-unit count
         mBlockIdx: cute.Tensor | None,  # (batch, num_heads_kv, 1, n_units) int32 unit list
+        mSink: cute.Tensor | None,  # (num_heads,) learnable sink logits
         softmax_scale: Float32,
         mask_row: Int32,  # the query's row in the column mask
         stream: cuda.CUstream,
@@ -584,6 +588,7 @@ class _SwapABCore:
             mStartEnd,
             mBlockCnt,
             mBlockIdx,
+            mSink,
             softmax_scale_log2,
             mask_row,
             tiled_mma_qk,
@@ -621,6 +626,7 @@ class _SwapABCore:
         mStartEnd: cute.Tensor | None,
         mBlockCnt: cute.Tensor | None,
         mBlockIdx: cute.Tensor | None,
+        mSink: cute.Tensor | None,
         softmax_scale_log2: Float32,
         mask_row: Int32,
         tiled_mma_qk: cute.TiledMma,
@@ -1488,6 +1494,9 @@ class _SwapABCore:
                 sRowMax,
                 sRowSumWarp,
                 mLSE_partial,
+                mSink,
+                kv_head_idx * qhead_per_kvhead,
+                qhead_per_kvhead,
             )
 
         # Free TMEM once every role is done with it.
@@ -1507,6 +1516,9 @@ class _SwapABCore:
         sRowMax: cute.Tensor,
         sRowSumWarp: cute.Tensor,
         mLSE_partial: cute.Tensor | None,
+        mSink: cute.Tensor | None,
+        sink_head_base: Int32,
+        qhead_per_kvhead: Int32,
     ):
         split_id, bh_idx = block_idx
         lane_owns_head = lane_idx < tile_hq
@@ -1522,6 +1534,16 @@ class _SwapABCore:
             row_sum_w01 = sRowSumWarp[0, lane_idx] + sRowSumWarp[1, lane_idx]
             row_sum_w23 = sRowSumWarp[2, lane_idx] + sRowSumWarp[3, lane_idx]
             row_sum = row_sum_w01 + row_sum_w23
+            if const_expr(mSink is not None):
+                # The sink is one more logit (natural-log units, zero value row), counted once:
+                # on split 0. row_max is in log2 units of the scaled scores.
+                if split_id == 0 and lane_idx < qhead_per_kvhead:
+                    sink_log2 = Float32(mSink[sink_head_base + lane_idx]) * LOG2_E
+                    if row_max_lane == -Float32.inf:
+                        row_max_lane = sink_log2
+                        row_sum = Float32(1.0)
+                    else:
+                        row_sum += exp2_fast(sink_log2 - row_max_lane)
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
@@ -1548,7 +1570,11 @@ class FlashMaskDecodeSm100SwapAB:
     """Single-query decode with (B, S, H, D) tensors; the caller owns allocation and combine.
 
     Split outputs are normalized fp32 O and natural-log LSE; with one split the kernel writes
-    the input-dtype output directly. A head whose keys are all masked gets O = 0, LSE = -inf.
+    the input-dtype output directly. A head whose keys are all masked gets O = 0, LSE = -inf
+    (LSE = sink with mSink).
+
+    mSink (optional, (h,) fp16 / bf16 / fp32) is the main kernel's learnable_sink: one extra
+    logit per query head, in units of the scaled scores, whose value row is zero.
 
     mask_num_vecs (0 = no mask), mask_is_causal and mask_per_head describe startend_row_indices
     as in _SwapABCore; the host picks them, they change the generated code. occupancy is the
@@ -1594,6 +1620,7 @@ class FlashMaskDecodeSm100SwapAB:
         mStartEnd: cute.Tensor | None,  # (b, h_m, s_k, num_vecs) int32 | None
         mBlockCnt: cute.Tensor | None,  # (b, h_k, 1) int32 | None
         mBlockIdx: cute.Tensor | None,  # (b, h_k, 1, n_units) int32 | None
+        mSink: cute.Tensor | None,  # (h,) | None
         softmax_scale: Float32,
         mask_row: Int32,  # the query's mask row: s_k - 1 bottom-right, 0 as the main kernel
         stream: cuda.CUstream,
@@ -1615,6 +1642,9 @@ class FlashMaskDecodeSm100SwapAB:
             assert mStartEnd is not None and not self.mask_args[2]
             assert len(mBlockIdx.shape) == 4 and mBlockIdx.element_type == Int32
             assert len(mBlockCnt.shape) == 3 and mBlockCnt.element_type == Int32
+        if const_expr(mSink is not None):
+            assert len(mSink.shape) == 1
+            assert mSink.element_type in (cutlass.Float16, cutlass.BFloat16, Float32)
 
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         batch, num_heads = mQ.shape[0], mQ.shape[2]
@@ -1650,6 +1680,7 @@ class FlashMaskDecodeSm100SwapAB:
             mStartEnd,
             mBlockCnt,
             mBlockIdx,
+            mSink,
             softmax_scale,
             mask_row,
             stream,

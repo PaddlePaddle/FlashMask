@@ -137,15 +137,15 @@ def _flash_attn_fwd(
     # SM100 single-token forward without autograd runs the SwapAB decode kernel (the branch
     # before the main kernel's compile below). It applies the main kernel's mask semantics:
     # the query is mask row 0, and bottom-right causal hides no key from the only row.
+    # learnable_sink is applied as in the main kernel (once, on split 0).
     use_swapab_decode = (
         compute_capability == 10
         and seqlen_q == 1
-        and learnable_sink is None
         and window_size_left is None
         and window_size_right is None
         and block_sparse_tensors is None
         and block_logit is None
-        and not any(be.requires_grad(t) for t in (q, k, v))
+        and not any(be.requires_grad(t) for t in (q, k, v, learnable_sink) if t is not None)
         and (group is None or _dist_world_size(be, group) == 1)
         and swapab_decode_supported(q, k, v, startend_row_indices, causal, be)
     )
@@ -709,6 +709,8 @@ def _flash_attn_fwd(
             mask_per_head,
             use_block_list,
             occupancy,
+            learnable_sink is not None,
+            be.to_cute_dtype(learnable_sink.dtype) if learnable_sink is not None else None,
         )
         decode_args = (
             q_tensor,
@@ -719,6 +721,7 @@ def _flash_attn_fwd(
             mask_tensor,
             blk_cnt_tensor,
             blk_idx_tensor,
+            learnable_sink_tensor,
             cutlass.Float32(softmax_scale),
             cutlass.Int32(0),  # the query's mask row
             current_stream,
