@@ -43,6 +43,7 @@ from .cute_dsl_utils import assume_tensor_aligned
 from .named_barrier import NamedBarrierFwdSm100SwapAB
 from .pack_gqa import pack_gqa_layout
 from .pipeline import NamedBarrier
+from .softmax import apply_learnable_sink
 
 
 exp2_fast = partial(cute.math.exp2, fastmath=True)
@@ -1534,20 +1535,18 @@ class _SwapABCore:
             row_sum_w01 = sRowSumWarp[0, lane_idx] + sRowSumWarp[1, lane_idx]
             row_sum_w23 = sRowSumWarp[2, lane_idx] + sRowSumWarp[3, lane_idx]
             row_sum = row_sum_w01 + row_sum_w23
+            output_correction = Float32(1.0)
             if const_expr(mSink is not None):
                 # The sink is one more logit (natural-log units, zero value row), counted once:
                 # on split 0. row_max is in log2 units of the scaled scores.
                 if split_id == 0 and lane_idx < qhead_per_kvhead:
-                    sink_log2 = Float32(mSink[sink_head_base + lane_idx]) * LOG2_E
-                    if row_max_lane == -Float32.inf:
-                        row_max_lane = sink_log2
-                        row_sum = Float32(1.0)
-                    else:
-                        row_sum += exp2_fast(sink_log2 - row_max_lane)
+                    row_max_lane, row_sum, output_correction = apply_learnable_sink(
+                        row_max_lane, row_sum, Float32(mSink[sink_head_base + lane_idx])
+                    )
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
-            sRowMax[lane_idx] = inv_sum
+            sRowMax[lane_idx] = inv_sum * output_correction
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
                     lse = -Float32.inf

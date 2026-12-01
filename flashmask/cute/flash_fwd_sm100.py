@@ -20,7 +20,7 @@ from . import copy_utils
 from .barrier import wait_write_ptr_ge
 from . import pipeline
 from .mask import AttentionMask
-from .softmax import SoftmaxSm100
+from .softmax import SoftmaxSm100, apply_learnable_sink
 from .seqlen_info import SeqlenInfoQK
 from .block_info import BlockInfo
 from .block_sparsity import BlockSparseTensors
@@ -1468,7 +1468,12 @@ class FlashAttentionForwardSm100:
             mBlockBos if const_expr(self.has_block_bos) else None,
             overlap_info,
             mSchedCounter,
-            mO_gmem if const_expr(self.fm_persistent) else None,
+            mO_gmem
+            if const_expr(
+                self.fm_persistent
+                or (self.is_split_kv and not self.use_block_sparsity and learnable_sink is not None)
+            )
+            else None,
             tma_atom_Oc,
             mOc,
             self.sOc_layout,
@@ -2081,6 +2086,7 @@ class FlashAttentionForwardSm100:
                 flashmask_info,
                 mQ.shape[2], # (s_q, d, h, b)
                 sOc_full_view=sOc_full_view,
+                mO_gmem=mO_gmem,
             )
             self.tmem_dealloc_arrive(mbar_ptr + self.mbar_tmem_dealloc_offset)
 
@@ -4540,6 +4546,7 @@ class FlashAttentionForwardSm100:
         flashmask_info: Optional[FlashMaskInfo] = None,
         num_heads: Optional[Int32] = None,
         sOc_full_view: Optional[cute.Tensor] = None,
+        mO_gmem: Optional[cute.Tensor] = None,
     ):
         tidx = cute.arch.thread_idx()[0] % (cute.arch.WARP_SIZE * len(self.correction_warp_ids))
 
@@ -4736,25 +4743,26 @@ class FlashAttentionForwardSm100:
                     # scale = tSrScale_t2r[0]
                     row_sum = sScale[corr_row + stage * self.m_block_size]
                     if const_expr(mLSE is not None or learnable_sink is not None):
-                        row_max = sScale[corr_row + stage * self.m_block_size + self.m_block_size * 2]
+                        row_max_log2 = (
+                            sScale[corr_row + stage * self.m_block_size + self.m_block_size * 2]
+                            * softmax_scale_log2
+                        )
                     else:
-                        row_max = None
+                        row_max_log2 = None
                     cute.arch.mbarrier_arrive(mbar_ptr + self.mbar_softmax_corr_empty_offset + stage)
+                    output_correction = Float32(1.0)
                     if const_expr(learnable_sink is not None):
-                        LOG2_E = math.log2(math.e)
                         sink_val = learnable_sink_val[stage]
                         if const_expr(not self.is_split_kv) or split_idx == 0:
-                            if row_max == -Float32.inf:
-                                # It's possible to have an empty row with splitKV.
-                                row_max = sink_val * (LOG2_E / softmax_scale_log2)
-                                row_sum = Float32(1.0)
-                            else:
-                                row_sum += utils.exp2f(
-                                    sink_val * LOG2_E - row_max * softmax_scale_log2
-                                )
+                            # A finite sink with an empty row (row_max_log2 == -inf) makes the
+                            # sink the max: correction = 0, row_sum = 1, i.e. O = 0 and LSE = sink.
+                            row_max_log2, row_sum, output_correction = apply_learnable_sink(
+                                row_max_log2, row_sum, sink_val
+                            )
                     acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
-                    stats[stage] = (row_sum, row_max, acc_O_mn_row_is_zero_or_nan)
+                    stats[stage] = (row_sum, row_max_log2, acc_O_mn_row_is_zero_or_nan)
                     scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
+                    scale = scale * output_correction
                     if const_expr(self.pp_lazy_o_wait):
                         last_block = pp_base + total_block_count - 1
                         cute.arch.mbarrier_wait(
@@ -4853,7 +4861,6 @@ class FlashAttentionForwardSm100:
                         softmax_corr_consumer_phase,
                         o_corr_consumer_phase,
                         corr_epi_producer_phase,
-                        softmax_scale_log2,
                         mO_cur,
                         gO,
                         gmem_tiled_copy_O_for_empty_tile,
@@ -4870,10 +4877,10 @@ class FlashAttentionForwardSm100:
                         (self.m_block_size,),
                         (self.m_tile_index(m_block, stage, corr_cta_coord_v),),
                     )
-                    row_sum, row_max, acc_O_mn_row_is_zero_or_nan = stats[stage]
+                    row_sum, row_max_log2, acc_O_mn_row_is_zero_or_nan = stats[stage]
                     LN2 = math.log(2.0)
                     lse = (
-                        (row_max * softmax_scale_log2 + utils.log2f(row_sum)) * LN2
+                        (row_max_log2 + utils.log2f(row_sum)) * LN2
                         if not acc_O_mn_row_is_zero_or_nan
                         else -Float32.inf
                     )
@@ -4885,6 +4892,30 @@ class FlashAttentionForwardSm100:
                     if corr_row < seqlen_q - self.m_tile_index(
                         m_block, stage, corr_cta_coord_v
                     ) * self.m_block_size:
+                        if const_expr(
+                            self.is_split_kv
+                            and not self.use_block_sparsity
+                            and not self.enable_flashmask
+                            and learnable_sink is not None
+                        ):
+                            if not has_work and split_idx == 0:
+                                # A finite LSE makes the combine kernel consume this row's O
+                                # partial, but no warp wrote O for a dense split with no KV
+                                # work: store zeros here (split-KV forces pack_gqa off).
+                                lse = Float32(learnable_sink[head_idx])
+                                mO_empty = mO_cur
+                                if const_expr(mO_gmem is not None):
+                                    mO_empty = seqlen.offset_batch_Q(
+                                        mO_gmem, batch_idx, dim=3
+                                    )[None, None, head_idx, split_idx]
+                                copy_utils.store_zero_fp32_row(
+                                    mO_empty[
+                                        self.m_tile_index(m_block, stage, corr_cta_coord_v)
+                                        * self.m_block_size
+                                        + corr_row,
+                                        None,
+                                    ]
+                                )
                         # This actually just works with PackGQA too
                         # Folded accumulator: the two threads sharing this row write the same
                         # lse to the same address.
