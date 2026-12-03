@@ -27,11 +27,36 @@ from ...backend import _torch as _backend_adapter  # noqa: F401
 from ...backend import get_backend
 from ...distributed import _torch as _dist_adapter  # noqa: F401
 from ...cute.ops._common import _check_cutedsl_supported, _dist_world_size
-from .autograd import FlashMaskFunc
+from .autograd import FlashMaskFunc, SparseMlaFunction
 
 __all__ = [
     "flashmask_attention",
+    "sparse_mla_attention",
+    "sparse_mla_backward",
 ]
+
+
+def _pad_indices(indices):
+    """Append ``-1`` slots until the Top-K capacity hits the kernel's tile.
+
+    ``-1`` is the invalid sentinel, so padding never changes the result; it
+    only lets the kernel walk whole tiles. Both entry points pad identically,
+    which is what lets a caller hand the backward its original tensor.
+    """
+    from ...cute.sparse_mla_metadata import SPARSE_TILE_K
+
+    topk = indices.shape[-1]
+    aligned = (topk + SPARSE_TILE_K - 1) // SPARSE_TILE_K * SPARSE_TILE_K
+    if aligned == topk:
+        return indices
+    padded = torch.full(
+        (*indices.shape[:-1], aligned),
+        -1,
+        dtype=torch.int32,
+        device=indices.device,
+    )
+    padded[..., :topk] = indices
+    return padded
 
 
 def flashmask_attention(
@@ -104,3 +129,129 @@ def flashmask_attention(
         q, k, v, causal, softmax_scale, learnable_sink, startend_row_indices, group
     )
     return (out, lse) if return_lse else out
+
+
+def sparse_mla_attention(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    lengths: Optional[torch.Tensor] = None,
+    learnable_sink: Optional[torch.Tensor] = None,
+    causal: bool = False,
+    softmax_scale: Optional[float] = None,
+    return_lse: bool = False,
+    return_kv_lse: bool = False,
+):
+    """Token-index sparse MLA forward.
+
+    Args:
+        q: (batch, seqlen, 64, head_dim) fp16/bf16.
+        kv: (batch, seqlen_kv, head_dim) of q's dtype. The same latent is K and
+            V; V reads the first 512 channels.
+        indices: (batch, seqlen, topk) int32, **batch-local** token ids. ``-1``
+            is an invalid slot. ``topk`` may be any value; a non-multiple of 64
+            is padded with ``-1`` here.
+        lengths: optional (batch, seqlen) int32 valid prefix per row.
+        learnable_sink: optional (64,) fp32. Enters the denominator only;
+            ``lse`` includes it and ``lse_kv`` does not.
+        causal: additionally hides ``id > q_pos + (seqlen_kv - seqlen)``.
+        return_lse: also return ``lse`` (batch, 64, seqlen) fp32.
+        return_kv_lse: also return ``lse_kv``, the KV-only log-sum-exp.
+
+    Returns:
+        ``out``, or ``(out, lse)``, or ``(out, lse, lse_kv)``.
+
+    Differentiable through ``q``, ``kv`` and ``learnable_sink``. The backward
+    runs one fused kernel (dQ written once, dKV scattered with fp32 atomics) and
+    is not bit-deterministic: repeated calls may differ in the last bits of
+    dKV/dSink.
+    """
+    from ...cute.ops.sparse_mla import sparse_mla_attention as _impl
+
+    if indices.dtype != torch.int32:
+        raise ValueError(f"indices must be torch.int32, got {indices.dtype}")
+    if indices.dim() != 3:
+        raise ValueError(f"indices must be (batch, seqlen, topk), got {tuple(indices.shape)}")
+
+    indices = _pad_indices(indices)
+
+    needs_grad = any(
+        t is not None and t.requires_grad for t in (q, kv, learnable_sink)
+    )
+    if not needs_grad:
+        return _impl(
+            q,
+            kv,
+            indices,
+            lengths=lengths,
+            learnable_sink=learnable_sink,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            return_lse=return_lse,
+            return_kv_lse=return_kv_lse,
+        )
+
+    out, lse, lse_kv = SparseMlaFunction.apply(
+        q, kv, indices, lengths, learnable_sink, causal, softmax_scale
+    )
+    if return_lse and return_kv_lse:
+        return out, lse, lse_kv
+    if return_lse:
+        return out, lse
+    if return_kv_lse:
+        return out, lse_kv
+    return out
+
+
+def sparse_mla_backward(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    do: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    lengths: Optional[torch.Tensor] = None,
+    learnable_sink: Optional[torch.Tensor] = None,
+    causal: bool = False,
+    softmax_scale: Optional[float] = None,
+    deterministic: bool = False,
+    dq=None,
+    dkv=None,
+):
+    """Gradients of `sparse_mla_attention` with respect to its inputs.
+
+    Bypasses autograd for callers that drive their own training loop; the
+    autograd path calls the same kernel.
+
+    q/kv/indices must be the values the forward saw, and `indices` is padded
+    here exactly as the forward pads it, so the caller's original tensor is
+    fine. do is dO, shaped like the forward output. lse is the forward's
+    sink-inclusive log-sum-exp -- with a sink it is *not* `lse_kv`, because the
+    sink shares the softmax denominator with the selected slots.
+
+    Returns (dq, dkv, dsink); dsink is None when the forward had no sink.
+    deterministic is refused: dKV and dSink accumulate with fp32 atomics, so
+    repeated runs are not bit-identical.
+    """
+    from ...cute.ops.sparse_mla import sparse_mla_backward as _impl
+
+    if indices.dtype != torch.int32:
+        raise ValueError(f"indices must be torch.int32, got {indices.dtype}")
+    if indices.dim() != 3:
+        raise ValueError(f"indices must be (batch, seqlen, topk), got {tuple(indices.shape)}")
+
+    return _impl(
+        q,
+        kv,
+        _pad_indices(indices),
+        do,
+        lse,
+        lengths=lengths,
+        learnable_sink=learnable_sink,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        deterministic=deterministic,
+        dq=dq,
+        dkv=dkv,
+    )

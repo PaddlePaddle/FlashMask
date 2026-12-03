@@ -26,7 +26,7 @@ from ...cute.flashmask_utils import FlashMaskInfoPaddle
 from ...cute.ops.bwd import _flash_attn_bwd
 from ...cute.ops.fwd import _flash_attn_fwd
 
-__all__ = ["FlashMaskFunc"]
+__all__ = ["FlashMaskFunc", "SparseMlaFunction"]
 
 
 class FlashMaskFunc(torch.autograd.Function):
@@ -100,4 +100,78 @@ class FlashMaskFunc(torch.autograd.Function):
             dsink if sink_needs else None,
             None,  # startend_row_indices
             None,  # group
+        )
+
+
+class SparseMlaFunction(torch.autograd.Function):
+    """Autograd wiring for token-index sparse MLA.
+
+    ``lse`` and ``lse_kv`` are marked non-differentiable: they are statistics
+    of the forward. The backward consumes ``lse``, the sink-inclusive softmax
+    normaliser -- the sink shares the denominator with the slots, so the KV
+    weights are ``exp(s - lse)``, not ``exp(s - lse_kv)``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: Optional[torch.Tensor] = None,
+        learnable_sink: Optional[torch.Tensor] = None,
+        causal: bool = False,
+        softmax_scale: Optional[float] = None,
+    ):
+        from ...cute.ops.sparse_mla import sparse_mla_attention as _fwd
+
+        out, lse, lse_kv = _fwd(
+            query,
+            kv,
+            indices,
+            lengths=lengths,
+            learnable_sink=learnable_sink,
+            causal=causal,
+            softmax_scale=softmax_scale,
+            return_lse=True,
+            return_kv_lse=True,
+            _allow_grad=True,
+        )
+        ctx.save_for_backward(query, kv, indices, lengths, learnable_sink, lse)
+        ctx.causal = causal
+        ctx.softmax_scale = softmax_scale
+        ctx.mark_non_differentiable(lse, lse_kv)
+        return out, lse, lse_kv
+
+    @staticmethod
+    def backward(ctx, dout, _dlse, _dlse_kv):
+        from ...cute.ops.sparse_mla import sparse_mla_backward as _bwd
+
+        query, kv, indices, lengths, learnable_sink, lse = ctx.saved_tensors
+        q_needs, kv_needs = ctx.needs_input_grad[:2]
+        sink_needs = ctx.needs_input_grad[4]
+        if dout is None:
+            dq_grad = None
+            dkv_grad = None
+            dsink = None
+        else:
+            dq_grad, dkv_grad, dsink = _bwd(
+                query,
+                kv,
+                indices,
+                dout,
+                lse,
+                lengths=lengths,
+                learnable_sink=learnable_sink,
+                causal=ctx.causal,
+                softmax_scale=ctx.softmax_scale,
+            )
+        return (
+            dq_grad if q_needs else None,
+            dkv_grad if kv_needs else None,
+            None,  # indices
+            None,  # lengths
+            dsink if sink_needs else None,
+            None,  # causal
+            None,  # softmax_scale
         )
