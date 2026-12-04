@@ -19,7 +19,7 @@ paddle imports, and likewise for torch.
 
 from .backend import framework_of
 
-__all__ = ["flashmask_attention"]
+__all__ = ["flashmask_attention", "sparse_mla_attention", "sparse_mla_backward"]
 
 
 def _frontend_for(tensor):
@@ -55,6 +55,36 @@ def flashmask_attention(query, key, value, *args, **kwargs):
     """
     _, fn = _frontend_for(query)
     return fn(query, key, value, *args, **kwargs)
+
+
+def sparse_mla_attention(query, kv, indices, *args, **kwargs):
+    """Token-index sparse MLA, dispatched on the tensor framework.
+
+    Same dispatch rule as `flashmask_attention`: the frontend owning ``query``
+    decides.
+    """
+    frontend, _ = _frontend_for(query)
+    fn = getattr(frontend, "sparse_mla_attention", None)
+    if fn is None:
+        raise NotImplementedError(
+            "the frontend for these tensors does not expose sparse_mla_attention yet"
+        )
+    return fn(query, kv, indices, *args, **kwargs)
+
+
+def sparse_mla_backward(query, kv, indices, do, lse, *args, **kwargs):
+    """Token-index sparse MLA backward, dispatched on the tensor framework.
+
+    ``lse`` is the forward's sink-inclusive softmax normaliser; ``indices`` is
+    the caller's Top-K tensor (padded inside, exactly as the forward pads it).
+    """
+    frontend, _ = _frontend_for(query)
+    fn = getattr(frontend, "sparse_mla_backward", None)
+    if fn is None:
+        raise NotImplementedError(
+            "the frontend for these tensors does not expose sparse_mla_backward yet"
+        )
+    return fn(query, kv, indices, do, lse, *args, **kwargs)
 
 
 # ============================================================
