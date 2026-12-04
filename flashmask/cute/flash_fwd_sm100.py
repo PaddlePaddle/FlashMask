@@ -4638,6 +4638,21 @@ class FlashAttentionForwardSm100:
                     total_block_count = cutlass.max(total_block_count, Int32(1))
                 has_work = const_expr(not self.is_split_kv) or total_block_count > Int32(0)
 
+            # Loaded before the has_work branch: a tile without KV work still needs the sink
+            # for its LSE (see the LSE store below).
+            learnable_sink_val = [None] * self.q_stage
+            if const_expr(learnable_sink is not None):
+                if const_expr(not self.pack_gqa):
+                    sink_val = Float32(learnable_sink[head_idx])
+                    learnable_sink_val = [sink_val] * self.q_stage
+                else:  # Each thread might have a different sink value due to different q_head
+                    for stage in cutlass.range_constexpr(self.q_stage):
+                        q_head_idx = (
+                            self.m_tile_index(m_block, stage, corr_cta_coord_v)
+                            * self.m_block_size + tidx
+                        ) % self.qhead_per_kvhead + head_idx * self.qhead_per_kvhead
+                        learnable_sink_val[stage] = Float32(learnable_sink[q_head_idx])
+
             if has_work:
 
                 # Ignore first signal from softmax as no correction is required
@@ -4721,18 +4736,6 @@ class FlashAttentionForwardSm100:
                 # Even in the case of self.overlap_sO_sQ, we can write to stage 0 of sO without
                 # additional sync because the MMA in the top half must have been done.
                 # Similarly we can write to stage 1 of sO without additional sync.
-                learnable_sink_val = [None] * self.q_stage
-                if const_expr(learnable_sink is not None):
-                    if const_expr(not self.pack_gqa):
-                        sink_val = Float32(learnable_sink[head_idx])
-                        learnable_sink_val = [sink_val] * self.q_stage
-                    else:  # Each thread might have a different sink value due to different q_head
-                        for stage in cutlass.range_constexpr(self.q_stage):
-                            q_head_idx = (
-                                self.m_tile_index(m_block, stage, corr_cta_coord_v)
-                                * self.m_block_size + tidx
-                            ) % self.qhead_per_kvhead + head_idx * self.qhead_per_kvhead
-                            learnable_sink_val[stage] = Float32(learnable_sink[q_head_idx])
                 for stage in cutlass.range_constexpr(self.q_stage):
                     cute.arch.mbarrier_wait(
                         mbar_ptr + self.mbar_softmax_corr_full_offset + stage,
@@ -4916,6 +4919,17 @@ class FlashAttentionForwardSm100:
                                         None,
                                     ]
                                 )
+                        if const_expr(
+                            self.enable_flashmask
+                            and not self.is_split_kv
+                            and learnable_sink is not None
+                        ):
+                            if not has_work:
+                                # valid_block_count == 0: every key of these rows is masked, so
+                                # O = 0 and LSE = sink. O is already zero (zero-filled by the
+                                # wrapper or written by zero_empty_o_tiles); only the LSE is
+                                # missing, and -inf would send dsink to inf * 0 = NaN.
+                                lse = learnable_sink_val[stage]
                         # This actually just works with PackGQA too
                         # Folded accumulator: the two threads sharing this row write the same
                         # lse to the same address.
